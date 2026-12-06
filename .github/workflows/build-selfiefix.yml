@@ -5,7 +5,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - name: Set up Java 17
@@ -13,14 +13,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Verify preinstalled Android SDK
+        run: |
+          echo "Android SDK: $ANDROID_HOME"
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/aapt2"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/aapt2"
       - name: Fetch and identify source
         run: |
           git clone --depth 1 --branch master https://github.com/UDeedIt/Open-Camera.git upstream
           git -C upstream rev-parse HEAD | tee upstream-commit.txt
           grep -q 'android:versionName="1.56.2"' upstream/app/src/main/AndroidManifest.xml || { echo 'Unexpected source version; review patch before building.'; exit 1; }
-          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0'
       - name: Apply selfie patch
         working-directory: upstream
         run: |
