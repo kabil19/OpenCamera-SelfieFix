@@ -1,0 +1,211 @@
+name: Build Open Camera Selfie Fix
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Fetch and identify source
+        run: |
+          git clone --depth 1 --branch master https://github.com/UDeedIt/Open-Camera.git upstream
+          git -C upstream rev-parse HEAD | tee upstream-commit.txt
+          grep -q 'android:versionName="1.56.2"' upstream/app/src/main/AndroidManifest.xml || { echo 'Unexpected source version; review patch before building.'; exit 1; }
+          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0'
+      - name: Apply selfie patch
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          def replace_once(path, before, after):
+              p = Path(path)
+              s = p.read_text()
+              assert s.count(before) == 1, f'Unexpected source in {path}: {before}'
+              p.write_text(s.replace(before, after, 1))
+          java_dir = 'app/src/main/java/net/sourceforge/opencamera/'
+          gradle = 'app/build.gradle'
+          manifest = 'app/src/main/AndroidManifest.xml'
+          replace_once(gradle, 'applicationId "net.sourceforge.opencamera"', 'applicationId "net.sourceforge.opencamera.selfiefix"')
+          replace_once(gradle, 'dependencies {', "dependencies {\n    // Selfie Fix modification, 2026-12-06\n    implementation 'androidx.media3:media3-transformer:1.5.1'\n    implementation 'androidx.media3:media3-effect:1.5.1'")
+          replace_once(manifest, 'android:label="@string/app_name"', 'android:label="Open Camera Selfie Fix"')
+          p = java_dir + 'MyApplicationInterface.java'
+          replace_once(p, 'public void startedVideo() {', '''public void startedVideo() {
+                  // Selfie Fix modification, 2026-12-06: remember which lens recorded this clip.
+                  CameraController selfieFixController = main_activity.getPreview().getCameraController();
+                  selfieFixFrontRecording = selfieFixController != null &&
+                          selfieFixController.getFacing() == CameraController.Facing.FACING_FRONT;''')
+          replace_once(p, 'private File last_video_file = null;', '''// Selfie Fix modification, 2026-12-06.
+              private boolean selfieFixFrontRecording;
+              private File last_video_file = null;''')
+          replace_once(p, 'boolean done = broadcastVideo(video_method, uri, filename);', '''boolean done = broadcastVideo(video_method, uri, filename);
+                  // Selfie Fix modification, 2026-12-06: never overwrite the original video.
+                  if (done && selfieFixFrontRecording && !isVideoCaptureIntent() &&
+                          Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      Uri selfieFixInput = video_method == VideoMethod.FILE && filename != null
+                              ? Uri.fromFile(new File(filename)) : uri;
+                      if (selfieFixInput != null) {
+                          SelfieFixExporter.enqueue(main_activity.getApplicationContext(), selfieFixInput);
+                      }
+                  }''')
+          Path(java_dir + 'SelfieFixExporter.java').write_text('''// SPDX-License-Identifier: GPL-3.0-or-later
+          // Selfie Fix experimental modification, 2026-12-06.
+          package net.sourceforge.opencamera;
+
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.net.Uri;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.MediaStore;
+          import android.util.Log;
+          import android.widget.Toast;
+          import androidx.media3.common.MediaItem;
+          import androidx.media3.common.MimeTypes;
+          import androidx.media3.common.util.UnstableApi;
+          import androidx.media3.effect.ScaleAndRotateTransformation;
+          import androidx.media3.transformer.Composition;
+          import androidx.media3.transformer.EditedMediaItem;
+          import androidx.media3.transformer.Effects;
+          import androidx.media3.transformer.ExportException;
+          import androidx.media3.transformer.ExportResult;
+          import androidx.media3.transformer.Transformer;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.IOException;
+          import java.io.OutputStream;
+          import java.util.ArrayDeque;
+          import java.util.Collections;
+          import java.util.UUID;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.ExecutorService;
+
+          @UnstableApi
+          final class SelfieFixExporter {
+              private static final Handler MAIN = new Handler(Looper.getMainLooper());
+              private static final ExecutorService IO = Executors.newSingleThreadExecutor();
+              private static final ArrayDeque<Uri> QUEUE = new ArrayDeque<>();
+              private static boolean busy;
+              private static Transformer active;
+
+              static void enqueue(Context context, Uri input) {
+                  Context app = context.getApplicationContext();
+                  MAIN.post(() -> {
+                      QUEUE.add(input);
+                      next(app);
+                  });
+              }
+
+              private static void next(Context app) {
+                  if (busy || QUEUE.isEmpty()) return;
+                  busy = true;
+                  Uri input = QUEUE.remove();
+                  File temp = new File(app.getCacheDir(), "selfie-fix-" + UUID.randomUUID() + ".mp4");
+                  toast(app, "Creating corrected selfie copy. Keep app open.");
+                  try {
+                      Effects effects = new Effects(Collections.emptyList(), Collections.singletonList(
+                              new ScaleAndRotateTransformation.Builder().setScale(-1f, 1f).build()));
+                      EditedMediaItem item = new EditedMediaItem.Builder(MediaItem.fromUri(input))
+                              .setEffects(effects).build();
+                      active = new Transformer.Builder(app)
+                              .setVideoMimeType(MimeTypes.VIDEO_H264)
+                              .addListener(new Transformer.Listener() {
+                                  @Override public void onCompleted(Composition composition, ExportResult result) {
+                                      IO.execute(() -> {
+                                          String message;
+                                          try {
+                                              publish(app, temp);
+                                              message = "Corrected selfie saved in Movies/SelfieFix";
+                                          } catch (Exception e) {
+                                              Log.e("SelfieFix", "Could not save corrected copy", e);
+                                              message = "Correction failed. Original video is safe.";
+                                          } finally {
+                                              temp.delete();
+                                          }
+                                          final String status = message;
+                                          MAIN.post(() -> finish(app, status));
+                                      });
+                                  }
+                                  @Override public void onError(Composition composition, ExportResult result, ExportException error) {
+                                      Log.e("SelfieFix", "Video export failed", error);
+                                      temp.delete();
+                                      finish(app, "Correction failed. Original video is safe.");
+                                  }
+                              }).build();
+                      active.start(item, temp.getAbsolutePath());
+                  } catch (RuntimeException e) {
+                      Log.e("SelfieFix", "Could not start correction", e);
+                      temp.delete();
+                      finish(app, "Correction failed. Original video is safe.");
+                  }
+              }
+
+              private static void publish(Context app, File temp) throws IOException {
+                  if (!temp.isFile() || temp.length() == 0) throw new IOException("Empty export");
+                  ContentValues values = new ContentValues();
+                  values.put(MediaStore.Video.Media.DISPLAY_NAME, "SELFIE_FIXED_" + System.currentTimeMillis() + ".mp4");
+                  values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                  values.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SelfieFix");
+                  values.put(MediaStore.Video.Media.IS_PENDING, 1);
+                  Uri output = app.getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                  if (output == null) throw new IOException("Cannot create output");
+                  try {
+                      try (FileInputStream in = new FileInputStream(temp);
+                           OutputStream out = app.getContentResolver().openOutputStream(output, "w")) {
+                          if (out == null) throw new IOException("Cannot open output");
+                          byte[] buffer = new byte[128 * 1024];
+                          int n;
+                          while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                      }
+                      ContentValues complete = new ContentValues();
+                      complete.put(MediaStore.Video.Media.IS_PENDING, 0);
+                      if (app.getContentResolver().update(output, complete, null, null) < 1)
+                          throw new IOException("Cannot publish output");
+                  } catch (Exception e) {
+                      app.getContentResolver().delete(output, null, null);
+                      throw new IOException(e);
+                  }
+              }
+
+              private static void finish(Context app, String message) {
+                  active = null;
+                  busy = false;
+                  toast(app, message);
+                  next(app);
+              }
+              private static void toast(Context app, String message) {
+                  Toast.makeText(app, message, Toast.LENGTH_LONG).show();
+              }
+          }
+          ''')
+          Path('SELFIE-FIX-CHANGES.txt').write_text('''Experimental unofficial Open Camera modification, 2026-12-06.
+          Open Camera copyright Mark Harman and contributors; upstream licence retained.
+          Changes: separate application ID and label; Media3 1.5.1 dependencies; record front-facing state; export a horizontally flipped H.264 copy after standard recording completes. Original recording retained. No audio effects or audio removal requested; audio routing unchanged. Android 10+ only for automatic export. Keep app open until export completes. No on-device validation has been performed. Original app settings are not copied to this build. Gallery thumbnail may still show original. Intended for ordinary, short, single-segment recordings during initial testing.
+          ''')
+          PY
+      - name: Compile debug APK
+        working-directory: upstream
+        run: bash gradlew --no-daemon :app:assembleDebug
+      - name: Package APK and corresponding source
+        run: |
+          mkdir -p result
+          cp upstream/app/build/outputs/apk/debug/app-debug.apk result/Open-Camera-Selfie-Fix-debug.apk
+          cp upstream-commit.txt result/
+          cp upstream/SELFIE-FIX-CHANGES.txt result/
+          git -C upstream add -A
+          git -C upstream -c user.name='Selfie Fix build' -c user.email='build@example.invalid' commit -m 'Experimental selfie video correction'
+          git -C upstream archive --format=tar.gz --prefix=Open-Camera-Selfie-Fix/ -o "$PWD/result/modified-source.tar.gz" HEAD
+          sha256sum result/*.apk > result/APK-SHA256.txt
+      - name: Upload installable APK and source
+        uses: actions/upload-artifact@v4
+        with:
+          name: Open-Camera-Selfie-Fix
+          path: result/
