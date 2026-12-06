@@ -1,4 +1,4 @@
-name: Build Cont-friendly Cam V3
+name: Build Cont-friendly Cam V4
 on:
   workflow_dispatch:
 permissions:
@@ -8,6 +8,8 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
@@ -15,262 +17,31 @@ jobs:
           java-version: '17'
       - name: Verify preinstalled Android SDK
         run: |
-          echo "Android SDK: $ANDROID_HOME"
           test -f "$ANDROID_HOME/platforms/android-36/android.jar"
           test -x "$ANDROID_HOME/build-tools/35.0.0/aapt2"
           test -x "$ANDROID_HOME/build-tools/36.0.0/aapt2"
-      - name: Fetch and identify source
+      - name: Verify and extract exact V4 source
         run: |
-          git clone --depth 1 --branch master https://github.com/UDeedIt/Open-Camera.git upstream
-          git -C upstream rev-parse HEAD | tee upstream-commit.txt
-          grep -q 'android:versionName="1.56.2"' upstream/app/src/main/AndroidManifest.xml || { echo 'Unexpected source version; review patch before building.'; exit 1; }
-      - name: Apply selfie patch
-        working-directory: upstream
+          echo 'd52acfe7a5090272f3f87074f11c176dc2456c43408a5a560f163e9b9baaac2e  cont-friendly-cam-v4-source.tar.gz' | sha256sum -c -
+          tar -xzf cont-friendly-cam-v4-source.tar.gz
+      - name: Test silence detector
+        working-directory: Cont-friendly-Cam
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          def replace_once(path, before, after):
-              p = Path(path)
-              s = p.read_text()
-              assert s.count(before) == 1, f'Unexpected source in {path}: {before}'
-              p.write_text(s.replace(before, after, 1))
-          java_dir = 'app/src/main/java/net/sourceforge/opencamera/'
-          gradle = 'app/build.gradle'
-          manifest = 'app/src/main/AndroidManifest.xml'
-          replace_once(gradle, 'applicationId "net.sourceforge.opencamera"', 'applicationId "net.sourceforge.opencamera.contfriendly"')
-          replace_once(gradle, 'dependencies {', "dependencies {\n    // Selfie Fix modification, 2026-12-06\n    implementation 'androidx.media3:media3-transformer:1.5.1'\n    implementation 'androidx.media3:media3-effect:1.5.1'")
-          replace_once(manifest, 'android:label="@string/app_name"', 'android:label="Cont-friendly Cam"')
-          p = java_dir + 'MyApplicationInterface.java'
-          replace_once(p, 'public void startedVideo() {', '''public void startedVideo() {
-                  // Selfie Fix modification, 2026-12-06: remember which lens recorded this clip.
-                  CameraController selfieFixController = main_activity.getPreview().getCameraController();
-                  selfieFixFrontRecording = selfieFixController != null &&
-                          selfieFixController.getFacing() == CameraController.Facing.FACING_FRONT;''')
-          replace_once(p, 'private File last_video_file = null;', '''// Selfie Fix modification, 2026-12-06.
-              private boolean selfieFixFrontRecording;
-              private File last_video_file = null;''')
-          replace_once(p, 'boolean done = broadcastVideo(video_method, uri, filename);', '''boolean done = broadcastVideo(video_method, uri, filename);
-                  // Selfie Fix modification, 2026-12-06: retain source until corrected output is verified.
-                  if (done && selfieFixFrontRecording && !isVideoCaptureIntent() &&
-                          Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                      Uri selfieFixInput = video_method == VideoMethod.FILE && filename != null
-                              ? Uri.fromFile(new File(filename)) : uri;
-                      if (selfieFixInput != null) {
-                          SelfieFixExporter.enqueue(main_activity.getApplicationContext(), selfieFixInput);
-                      }
-                  }''')
-          Path(java_dir + 'SelfieFixExporter.java').write_text('''// SPDX-License-Identifier: GPL-3.0-or-later
-          // Selfie Fix experimental modification, 2026-12-06.
-          package net.sourceforge.opencamera;
-
-          import android.content.ContentValues;
-          import android.content.Context;
-          import android.net.Uri;
-          import android.media.MediaExtractor;
-          import android.media.MediaFormat;
-          import android.media.MediaScannerConnection;
-          import android.database.Cursor;
-          import android.os.Handler;
-          import android.os.Looper;
-          import android.provider.MediaStore;
-          import android.util.Log;
-          import android.widget.Toast;
-          import androidx.media3.common.MediaItem;
-          import androidx.media3.common.MimeTypes;
-          import androidx.media3.common.util.UnstableApi;
-          import androidx.media3.effect.ScaleAndRotateTransformation;
-          import androidx.media3.transformer.Composition;
-          import androidx.media3.transformer.EditedMediaItem;
-          import androidx.media3.transformer.Effects;
-          import androidx.media3.transformer.ExportException;
-          import androidx.media3.transformer.ExportResult;
-          import androidx.media3.transformer.Transformer;
-          import java.io.File;
-          import java.io.FileInputStream;
-          import java.io.IOException;
-          import java.io.OutputStream;
-          import java.util.ArrayDeque;
-          import java.util.Collections;
-          import java.util.UUID;
-          import java.util.concurrent.Executors;
-          import java.util.concurrent.ExecutorService;
-
-          @UnstableApi
-          final class SelfieFixExporter {
-              private static final Handler MAIN = new Handler(Looper.getMainLooper());
-              private static final ExecutorService IO = Executors.newSingleThreadExecutor();
-              private static final ArrayDeque<Uri> QUEUE = new ArrayDeque<>();
-              private static boolean busy;
-              private static Transformer active;
-
-              static void enqueue(Context context, Uri input) {
-                  Context app = context.getApplicationContext();
-                  MAIN.post(() -> {
-                      QUEUE.add(input);
-                      next(app);
-                  });
-              }
-
-              private static void next(Context app) {
-                  if (busy || QUEUE.isEmpty()) return;
-                  busy = true;
-                  Uri input = QUEUE.remove();
-                  File temp = new File(app.getCacheDir(), "selfie-fix-" + UUID.randomUUID() + ".mp4");
-                  toast(app, "Preparing your video… Keep Cont-friendly Cam open.");
-                  try {
-                      Effects effects = new Effects(Collections.emptyList(), Collections.singletonList(
-                              new ScaleAndRotateTransformation.Builder().setScale(-1f, 1f).build()));
-                      EditedMediaItem item = new EditedMediaItem.Builder(MediaItem.fromUri(input))
-                              .setEffects(effects).build();
-                      active = new Transformer.Builder(app)
-                              .setVideoMimeType(MimeTypes.VIDEO_H264)
-                              .addListener(new Transformer.Listener() {
-                                  @Override public void onCompleted(Composition composition, ExportResult result) {
-                                      IO.execute(() -> {
-                                          String message;
-                                          try {
-                                              verifyTracks(app, input, Uri.fromFile(temp));
-                                              publish(app, temp, input);
-                                              try {
-                                                  boolean removed = removeOriginal(app, input);
-                                                  message = removed ? "Video saved • Cont-friendly Cam" :
-                                                          "Video saved. Original could not be removed automatically.";
-                                              } catch (Exception cleanupError) {
-                                                  Log.w("SelfieFix", "Original retained", cleanupError);
-                                                  message = "Video saved. Original retained for safety.";
-                                              }
-                                          } catch (Exception e) {
-                                              Log.e("SelfieFix", "Could not save corrected copy", e);
-                                              message = "Correction failed. Original video is safe.";
-                                          } finally {
-                                              temp.delete();
-                                          }
-                                          final String status = message;
-                                          MAIN.post(() -> finish(app, status));
-                                      });
-                                  }
-                                  @Override public void onError(Composition composition, ExportResult result, ExportException error) {
-                                      Log.e("SelfieFix", "Video export failed", error);
-                                      temp.delete();
-                                      finish(app, "Correction failed. Original video is safe.");
-                                  }
-                              }).build();
-                      active.start(item, temp.getAbsolutePath());
-                  } catch (RuntimeException e) {
-                      Log.e("SelfieFix", "Could not start correction", e);
-                      temp.delete();
-                      finish(app, "Correction failed. Original video is safe.");
-                  }
-              }
-
-              // Compare essential streams and duration before deleting anything.
-              private static long[] inspect(Context app, Uri uri) throws IOException {
-                  MediaExtractor ex = new MediaExtractor();
-                  try {
-                      ex.setDataSource(app, uri, null);
-                      long[] info = new long[3]; // video duration, audio present, audio duration
-                      for (int i = 0; i < ex.getTrackCount(); i++) {
-                          MediaFormat f = ex.getTrackFormat(i);
-                          String mime = f.getString(MediaFormat.KEY_MIME);
-                          long duration = f.containsKey(MediaFormat.KEY_DURATION) ?
-                                  f.getLong(MediaFormat.KEY_DURATION) : 0;
-                          if (mime != null && mime.startsWith("video/"))
-                              info[0] = Math.max(info[0], duration);
-                          if (mime != null && mime.startsWith("audio/")) {
-                              info[1] = 1;
-                              info[2] = Math.max(info[2], duration);
-                          }
-                      }
-                      return info;
-                  } finally { ex.release(); }
-              }
-
-              private static void verifyTracks(Context app, Uri source, Uri output) throws IOException {
-                  long[] a = inspect(app, source);
-                  long[] b = inspect(app, output);
-                  if (a[0] <= 0 || b[0] <= 0 || Math.abs(a[0] - b[0]) > 750000L ||
-                          a[1] != b[1] || (a[1] == 1 && (a[2] <= 0 || b[2] <= 0 ||
-                          Math.abs(a[2] - b[2]) > 750000L)))
-                      throw new IOException("Export stream or duration verification failed");
-              }
-
-              private static boolean removeOriginal(Context app, Uri input) throws IOException {
-                  if ("content".equals(input.getScheme())) {
-                      // Only attempt removal of this recording, never a collection or directory.
-                      if (input.getLastPathSegment() == null) return false;
-                      return app.getContentResolver().delete(input, null, null) > 0;
-                  }
-                  if (!"file".equals(input.getScheme()) || input.getPath() == null) return false;
-                  File original = new File(input.getPath());
-                  if (!original.isFile()) return !original.exists();
-                  if (!original.delete()) return false;
-                  // Refresh MediaStore so Gallery does not keep a stale entry.
-                  MediaScannerConnection.scanFile(app, new String[]{original.getAbsolutePath()}, null, null);
-                  return true;
-              }
-
-              private static Uri publish(Context app, File temp, Uri input) throws IOException {
-                  if (!temp.isFile() || temp.length() == 0) throw new IOException("Empty export");
-                  ContentValues values = new ContentValues();
-                  values.put(MediaStore.Video.Media.DISPLAY_NAME, "CONT_" + System.currentTimeMillis() + ".mp4");
-                  values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
-                  values.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Cont-friendly Cam");
-                  values.put(MediaStore.Video.Media.IS_PENDING, 1);
-                  Uri output = app.getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
-                  if (output == null) throw new IOException("Cannot create output");
-                  try {
-                      try (FileInputStream in = new FileInputStream(temp);
-                           OutputStream out = app.getContentResolver().openOutputStream(output, "w")) {
-                          if (out == null) throw new IOException("Cannot open output");
-                          byte[] buffer = new byte[128 * 1024];
-                          int n;
-                          while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
-                      }
-                      // Verify the actual published bytes before releasing the pending item.
-                      verifyTracks(app, input, output);
-                      ContentValues complete = new ContentValues();
-                      complete.put(MediaStore.Video.Media.IS_PENDING, 0);
-                      if (app.getContentResolver().update(output, complete, null, null) < 1)
-                          throw new IOException("Cannot publish output");
-                      return output;
-                  } catch (Exception e) {
-                      try { app.getContentResolver().delete(output, null, null); }
-                      catch (Exception cleanupError) { Log.w("SelfieFix", "Pending output cleanup failed", cleanupError); }
-                      throw new IOException(e);
-                  }
-              }
-
-              private static void finish(Context app, String message) {
-                  active = null;
-                  busy = false;
-                  toast(app, message);
-                  next(app);
-              }
-              private static void toast(Context app, String message) {
-                  Toast.makeText(app, message, Toast.LENGTH_LONG).show();
-              }
-          }
-          ''')
-          Path('SELFIE-FIX-CHANGES.txt').write_text('''Cont-friendly Cam V3, unofficial Open Camera modification, 2026-12-06.
-          Open Camera copyright Mark Harman and contributors; upstream licence retained.
-          Changes: new application ID and label; existing Media3 1.5.1 horizontal correction; check audio/video track presence and duration before and after copying output into MediaStore; delete only the source recording after successful publication. If processing or deletion fails, preserve the original. Source recording may appear temporarily in Gallery. Audio routing unchanged. Android 10+ for automatic export. Keep app open until export completes. V3 has not been compiled or device tested. Original app settings are not copied. This version does not implement silence detection, timeline editing or a redesigned camera screen.
-          ''')
-          PY
+          mkdir -p /tmp/creator-test
+          javac -d /tmp/creator-test app/src/main/java/net/sourceforge/opencamera/CreatorSilenceGate.java creator-tests/GateTest.java
+          java -cp /tmp/creator-test net.sourceforge.opencamera.GateTest
       - name: Compile debug APK
-        working-directory: upstream
+        working-directory: Cont-friendly-Cam
         run: bash gradlew --no-daemon :app:assembleDebug
       - name: Package APK and corresponding source
         run: |
           mkdir -p result
-          cp upstream/app/build/outputs/apk/debug/app-debug.apk result/Cont-friendly-Cam-V3-debug.apk
-          cp upstream-commit.txt result/
-          cp upstream/SELFIE-FIX-CHANGES.txt result/
-          git -C upstream add -A
-          git -C upstream -c user.name='Selfie Fix build' -c user.email='build@example.invalid' commit -m 'Experimental selfie video correction'
-          git -C upstream archive --format=tar.gz --prefix=Cont-friendly-Cam/ -o "$PWD/result/modified-source.tar.gz" HEAD
+          cp Cont-friendly-Cam/app/build/outputs/apk/debug/app-debug.apk result/Cont-friendly-Cam-V4-debug.apk
+          cp cont-friendly-cam-v4-source.tar.gz result/modified-source.tar.gz
+          cp Cont-friendly-Cam/SELFIE-FIX-CHANGES.txt result/
           sha256sum result/*.apk > result/APK-SHA256.txt
-      - name: Upload installable APK and source
+      - name: Upload APK and source
         uses: actions/upload-artifact@v4
         with:
-          name: Cont-friendly-Cam-V3
+          name: Cont-friendly-Cam-V4
           path: result/
